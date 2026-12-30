@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "manifestHash": "ff7e4ed55c5fc94f8061c432726582884a0ff3371a3e7a51a52b395cbba6be24",
+  "manifestHash": "29fe065b428ba6c7484301467bbe8f945652bd9aeca1465eddc55204be5620dc",
   "packages": [],
   "go": {
     "goVersion": "1.26.0",

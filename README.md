@@ -5,7 +5,7 @@ In-memory and Redis caching for Ghi with TTL, atomic counters, read-through load
 ## Install
 
 ```sh
-mojave add arm092/cache https://github.com/arm092/ghi-cache.git v0.1.0
+mojave add arm092/cache https://github.com/arm092/ghi-cache.git v0.1.1
 ```
 
 ## Usage
@@ -56,3 +56,5 @@ Locks expire automatically and are not renewed.
 Use Ghi 1.0.0 and Mojave. Run `mojave install`, `ghi lint .` and
 `ghi test -v .` in the package directory. Integration tests with missing
 service settings are skipped.
+
+Requires Mojave 1.0.0 and a compiler embedding Mojave 1.0.0 for named libraries.
