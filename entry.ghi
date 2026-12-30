@@ -1,0 +1,6 @@
+namespace arm092.cache
+import time "go:time"
+private type Entry struct {
+	Value string
+	Expires time.Time
+}

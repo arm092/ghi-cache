@@ -1,0 +1,210 @@
+namespace arm092.cache
+import context "go:context"
+import rand "go:crypto/rand"
+import errors "go:errors"
+import redis "go:github.com/redis/go-redis/v9"
+import strconv "go:strconv"
+import sync "go:sync"
+import time "go:time"
+
+public class Cache {
+	private client * redis.Client
+	private items map[string]Entry
+	private lock * sync.Mutex
+	private prefix string
+	private sweep time.Time
+	constructor(prefix string = "") {
+		this.prefix = prefix
+		this.items = map[string]Entry{}
+		this.lock = &sync.Mutex{}
+	}
+	public static func redisURL(url string, prefix string = "") Cache {
+		cache := new Cache(prefix)
+		options := redis.ParseURL(url)
+		cache.client = redis.NewClient(options)
+
+		return cache
+	}
+	public func set(ctx context.Context, key string, value string, ttl time.Duration = 0) {
+		ctx.Err()
+		if ttl < 0 ||(ttl > 0 && ttl < time.Millisecond) {
+			throw new Exception("TTL must be zero or at least one millisecond")
+		}
+		key = this.prefix + key
+		if this.client != nil {
+			this.client.Set(ctx, key, value, ttl).Err()
+
+			return
+		}
+		this.lock.Lock()
+		defer this.lock.Unlock()
+		now := time.Now()
+		this.prune(now)
+		var deadline time.Time
+		if ttl > 0 {
+			deadline = now.Add(ttl)
+		}
+		this.items[key] = Entry{
+			Value: value,
+			Expires: deadline,
+		}
+	}
+	public func get(ctx context.Context, key string)(string, bool) {
+		ctx.Err()
+		key = this.prefix + key
+		if this.client != nil {
+			try {
+				value := this.client.Get(ctx, key).Result()
+
+				return value, true
+			} catch err GoError {
+				if errors.Is(err.cause, redis.Nil) {
+					return "", false
+				}
+				throw err
+			}
+		}
+		this.lock.Lock()
+		defer this.lock.Unlock()
+		item, ok := this.items[key]
+		if !ok ||(!item.Expires.IsZero() && !time.Now().Before(item.Expires)) {
+			delete(this.items, key)
+
+			return "", false
+		}
+
+		return item.Value, true
+	}
+	public func remove(ctx context.Context, key string) {
+		ctx.Err()
+		key = this.prefix + key
+		if this.client != nil {
+			this.client.Del(ctx, key).Err()
+
+			return
+		}
+		this.lock.Lock()
+		defer this.lock.Unlock()
+		delete(this.items, key)
+	}
+	public func close() {
+		if this.client != nil {
+			this.client.Close()
+		}
+	}
+
+	public func add(ctx context.Context, key string, value string, ttl time.Duration = 0) bool {
+		ctx.Err()
+		if ttl < 0 ||(ttl > 0 && ttl < time.Millisecond) {
+			throw new Exception("invalid TTL")
+		}
+		key = this.prefix + key
+		if this.client != nil {
+			return this.client.SetNX(ctx, key, value, ttl).Result()
+		}
+		this.lock.Lock()
+		defer this.lock.Unlock()
+		now := time.Now()
+		this.prune(now)
+		item, ok := this.items[key]
+		if ok &&(item.Expires.IsZero() || now.Before(item.Expires)) {
+			return false
+		}
+		var expiry time.Time
+		if ttl > 0 {
+			expiry = now.Add(ttl)
+		}
+		this.items[key] = Entry{
+			Value: value,
+			Expires: expiry,
+		}
+
+		return true
+	}
+	public func increment(ctx context.Context, key string, delta int64 = 1) int64 {
+		ctx.Err()
+		key = this.prefix + key
+		if this.client != nil {
+			return this.client.IncrBy(ctx, key, delta).Result()
+		}
+		this.lock.Lock()
+		defer this.lock.Unlock()
+		item, ok := this.items [key]
+		current := int64(0)
+		if ok &&(item.Expires.IsZero() || time.Now().Before(item.Expires)) {
+			current = strconv.ParseInt(item.Value, 10, 64)
+			if strconv.FormatInt(current, 10) != item.Value {
+				throw new Exception("invalid integer")
+			}
+		} else {
+			item = Entry{}
+		}
+		next := current + delta
+		if (delta > 0 && next < current) ||(delta < 0 && next > current) {
+			throw new Exception("counter overflow")
+		}
+		item.Value = strconv.FormatInt(next, 10)
+		this.items[key] = item
+
+		return next
+	}
+	public func remember(ctx context.Context, key string, ttl time.Duration, loader func() string) string {
+		for {
+			value, hit := this.get(ctx, key)
+			if hit {
+				return value
+			}
+			if loader == nil {
+				throw new Exception("loader required")
+			}
+			loaded := loader()
+			if this.add(ctx, key, loaded, ttl) {
+				return loaded
+			}
+		}
+	}
+	public func acquire(ctx context.Context, key string, ttl time.Duration) string {
+		if ttl < time.Millisecond {
+			throw new Exception("lock needs positive TTL")
+		}
+		token := rand.Text()
+		if this.add(ctx, "__lock:" + key, token, ttl) {
+			return token
+		}
+
+		return ""
+	}
+	public func release(ctx context.Context, key string, token string) bool {
+		ctx.Err()
+		if token == "" {
+			return false
+		}
+		key = this.prefix + "__lock:" + key
+		if this.client != nil {
+			result := this.client.Eval(ctx, "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0", []string{
+				key,
+			}, token).Int64()
+
+			return result == 1
+		}
+		this.lock.Lock()
+		defer this.lock.Unlock()
+		entry := this.items[key]
+		if entry.Value != token || !time.Now().Before(entry.Expires) {
+			return false
+		}
+		delete(this.items, key)
+
+		return true
+	}
+	private func prune(now time.Time) {
+		if !now.Before(this.sweep) {
+			this.sweep = now.Add(time.Minute)
+			for k, item := range this.items {
+				if !item.Expires.IsZero() && !now.Before(item.Expires) {
+					delete(this.items, k)
+				}
+			}
+		}
+	}
+}

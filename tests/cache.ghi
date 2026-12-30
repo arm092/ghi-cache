@@ -1,0 +1,65 @@
+namespace tests
+import arm092.cache.Cache
+import context "go:context"
+import rand "go:crypto/rand"
+import os "go:os"
+import testing "go:testing"
+import time "go:time"
+private func exercise(t *testing.T, c Cache) {
+	defer c.close()
+	ctx := context.Background()
+	key := rand.Text()
+	owner := c.acquire(ctx, key, time.Second)
+	if owner == "" || c.acquire(ctx, key, time.Second) != "" || c.release(ctx, key, "wrong") || !c.release(ctx, key, owner) {
+		t.Fatal("ownership")
+	}
+	calls := 0
+	loader := func() string {
+		calls++
+
+		return "10"
+	}
+	if c.remember(ctx, key, time.Minute, loader) != "10" || c.remember(ctx, key, time.Minute, loader) != "10" || calls != 1 || c.add(ctx, key, "20") || c.increment(ctx, key, - 1) != 9 {
+		t.Fatal("atomic cache operations")
+	}
+	c.remove(ctx, key)
+	done := make(chan bool, 8)
+	for i := 0; i < 8; i++ {
+		go func() {
+			c.increment(ctx, key)
+			done <- true
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		<-done
+	}
+	if c.increment(ctx, key, 0) != 8 {
+		t.Fatal("lost update")
+	}
+	c.set(ctx, key, "")
+	v, ok := c.get(ctx, key)
+	if !ok || v != "" {
+		t.Fatal("empty value")
+	}
+	c.remove(ctx, key)
+	_, found := c.get(ctx, key)
+	if found {
+		t.Fatal("delete")
+	}
+	c.set(ctx, key, "temp", 20 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	_, live := c.get(ctx, key)
+	if live {
+		t.Fatal("TTL")
+	}
+}
+func TestMemory(t *testing.T) {
+	exercise(t, new Cache())
+}
+func TestRedis(t *testing.T) {
+	url := os.Getenv("GHI_REDIS")
+	if url == "" {
+		t.Skip("GHI_REDIS missing")
+	}
+	exercise(t, Cache.redisURL(url, "test:"))
+}
